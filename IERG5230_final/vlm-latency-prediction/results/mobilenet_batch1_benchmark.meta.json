@@ -1,0 +1,12 @@
+{
+  "backbone": "torchvision/mobilenet_v3_small/IMAGENET1K_V1",
+  "device": "cuda",
+  "dtype": "torch.float16",
+  "sample_count": 1000,
+  "embedding_dim": 576,
+  "total_seconds_including_image_decode_and_preprocess": 9.789722899906337,
+  "mean_ms_per_image_at_batch_size": 9.789722899906337,
+  "batch_size": 1,
+  "warmup_iterations_excluded": 5,
+  "note": "Model loading and warm-up are excluded; image decode and preprocessing are included."
+}

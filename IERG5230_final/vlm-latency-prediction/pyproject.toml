@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vlm-latency-prediction"
+version = "0.1.0"
+description = "Measure and predict per-request VLM latency for DDL-aware wireless scheduling"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "matplotlib>=3.9,<4",
+  "numpy>=1.26,<3",
+  "nvidia-ml-py>=12.560",
+  "pandas>=2.2,<4",
+  "pillow>=10.4,<13",
+  "safetensors>=0.4",
+  "scikit-learn>=1.5,<2",
+  "tabulate>=0.9",
+  "torch>=2.7",
+  "torchvision>=0.22",
+  "tqdm>=4.66",
+  "transformers>=4.45,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3"]
+
+[project.scripts]
+vlm-download-coco = "vlm_latency.download_coco:main"
+vlm-collect = "vlm_latency.collect:main"
+vlm-embed = "vlm_latency.semantic:main"
+vlm-sim = "vlm_latency.scheduler_sim:main"
+vlm-sweep = "vlm_latency.scheduler_sweep:main"
+vlm-train = "vlm_latency.train:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+

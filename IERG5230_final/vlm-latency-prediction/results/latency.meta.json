@@ -1,0 +1,17 @@
+{
+  "created_at_utc": "2026-11-17T02:58:16.342647+00:00",
+  "model": "Salesforce/blip-image-captioning-base",
+  "sample_count": 1000,
+  "seed": 42,
+  "warmup": 5,
+  "num_ues": 10,
+  "max_new_tokens": 20,
+  "device": "cuda",
+  "dtype": "torch.float16",
+  "gpu_name": "NVIDIA GeForce RTX 5060 Ti",
+  "python": "3.12.14",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "torch": "2.11.0+cu128",
+  "transformers_model_revision": "default",
+  "target_definition": "JPEG bytes in memory to decoded caption; feature extraction excluded"
+}

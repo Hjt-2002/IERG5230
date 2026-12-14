@@ -1,0 +1,20 @@
+{
+  "num_ues": 10,
+  "fps_per_ue": 10.0,
+  "arrival_duration_ms": 2000,
+  "ddl_ms": 100.0,
+  "downlink_ms": 5.0,
+  "baseline_mean_vlm_ms": 83.9752066,
+  "slot_ms": 1,
+  "rb_per_slot": 120,
+  "bits_per_rb_slot": 4000,
+  "allocation_quantum_rb": 5,
+  "arrival_jitter_ms": 2.0,
+  "initial_phase_spread_ms": 0.0,
+  "pf_time_constant_slots": 100.0,
+  "weight_backlog": 0.2,
+  "weight_urgency": 0.7,
+  "weight_pf": 0.1,
+  "seed": 42,
+  "prediction_column": "pred_lstm_enhanced_ms"
+}
