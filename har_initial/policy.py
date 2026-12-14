@@ -108,20 +108,32 @@ def simulate(
     sim_threshold: float,
     qwen_at,
     similarity,
+    qwen_frame=None,
 ) -> dict:
     """Replay one clip.
 
     frames carry pixels, pixel_ms, smol_raw, smol_confidence, and smol_ms.
-    qwen_at(count) returns the cached Qwen result for the first count frames.
+    qwen_at(count) returns one Qwen call on the first count frames together.
+    qwen_frame(index) returns one Qwen call on that frame alone.
     similarity(left, right) returns (score, milliseconds).
     Latency is the compute the branch would spend. Class matching is separate.
+    The qwen branch sends every frame by itself. Its phrase is the last frame.
     """
     if branch == "qwen":
-        got = qwen_at(len(frames))
+        if qwen_frame is None:
+            raise RuntimeError("The per-frame Qwen baseline needs qwen_frame")
+        total = 0.0
+        phrase = ""
+        for index in range(len(frames)):
+            got = qwen_frame(index)
+            total += float(got.get("ms") or 0.0)
+            text = clean_phrase(got.get("raw") or "")
+            if text:
+                phrase = text
         return {
-            "phrase": clean_phrase(got.get("raw") or ""),
-            "latency_ms": round(float(got.get("ms") or 0.0), 1),
-            "uploads": 1,
+            "phrase": phrase,
+            "latency_ms": round(total, 1),
+            "uploads": len(frames),
             "skips": 0,
             "smol_calls": 0,
         }
@@ -236,8 +248,16 @@ def _self_check() -> None:
     early = simulate("hybrid", unsure, 0.5, 0.7, qwen_at, similarity)
     assert calls == [2] and early["phrase"] == "cycling", (calls, early)
 
-    qwen = simulate("qwen", changed, 0.5, 0.7, lambda count: {"raw": "cycling", "ms": 80}, similarity)
-    assert qwen["latency_ms"] == 80.0 and qwen["phrase"] == "cycling" and qwen["smol_calls"] == 0, qwen
+    qwen = simulate(
+        "qwen",
+        changed,
+        0.5,
+        0.7,
+        lambda count: {"raw": "cycling", "ms": 80},
+        similarity,
+        lambda index: {"raw": f"frame-{index}", "ms": 80},
+    )
+    assert qwen["latency_ms"] == 240.0 and qwen["uploads"] == 3 and qwen["phrase"] == "frame-2", qwen
     print("policy self-check ok")
 
 

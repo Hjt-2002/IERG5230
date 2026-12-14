@@ -4,7 +4,7 @@ Each clip contributes three frames about one second apart. The same frames
 feed three branches:
 
   smol     SmolVLM only. A quiet frame skips the model and keeps the phrase.
-  qwen     Qwen3.5-2B sees all three frames once.
+  qwen     Each frame is one Qwen call. The clip phrase is the last frame.
   hybrid   The live rule. Low token confidence uploads now. A confident phrase
            that leaves the current action must do so on two frames before the
            frames seen so far go to Qwen.
@@ -501,6 +501,82 @@ def run_qwen(dataset: str, clips: list[dict]) -> None:
             pass
 
 
+def run_qwen_each(dataset: str, clips: list[dict]) -> None:
+    """One Qwen call per frame. Frame 0 is copied from the existing one-frame cache."""
+    path = OUT / dataset / "qwen_each.jsonl"
+    done = read_jsonl(path)
+    prefix = read_jsonl(OUT / dataset / "qwen.jsonl")
+    for clip in clips:
+        if (clip["id"], 0) in done:
+            continue
+        src = prefix.get((clip["id"], 1))
+        if not src or src.get("compute_ms") is None:
+            continue
+        row = {
+            "clip": clip["id"],
+            "frame": 0,
+            "label": clip["label"],
+            "raw": src.get("raw") or "",
+            "compute_ms": src.get("compute_ms"),
+        }
+        append_jsonl(path, row)
+        done[(clip["id"], 0)] = row
+    pending = []
+    for clip in clips:
+        for index in range(3):
+            if (clip["id"], index) not in done:
+                pending.append((clip, index))
+    if not pending:
+        print(f"{dataset} qwen-each: cache has {len(done)} frames", flush=True)
+        return
+    device = vlm.pick_device()
+    print(f"{dataset} qwen-each: {len(pending)} frames on {device}", flush=True)
+    model, processor = vlm.load_qwen(device)
+    try:
+        warmup("qwen", model, processor, 1)
+        started = time.perf_counter()
+        for number, (clip, index) in enumerate(pending, start=1):
+            image = Image.open(abs_path(clip["frames"][index])).convert("RGB")
+            try:
+                generated = vlm.generate("qwen", model, processor, image, vlm.SMOL_PROMPT, QWEN_TOKENS)
+                row = {
+                    "clip": clip["id"],
+                    "frame": index,
+                    "label": clip["label"],
+                    "raw": generated["raw"],
+                    "compute_ms": generated["compute_ms"],
+                }
+            except Exception as exc:  # noqa: BLE001
+                row = {
+                    "clip": clip["id"],
+                    "frame": index,
+                    "label": clip["label"],
+                    "raw": "",
+                    "compute_ms": None,
+                    "error": str(exc),
+                }
+                gc.collect()
+            append_jsonl(path, row)
+            if number == 1 or number % 25 == 0 or number == len(pending):
+                elapsed = time.perf_counter() - started
+                rate = number / elapsed if elapsed else 0
+                left = (len(pending) - number) / rate if rate else 0
+                print(
+                    f"{dataset} qwen-each {number}/{len(pending)} frame={index} {row['compute_ms']} ms, about {left / 60:.1f} min left",
+                    flush=True,
+                )
+    finally:
+        del model, processor
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def p95(values: list[float]) -> float | None:
     if not values:
         return None
@@ -526,6 +602,7 @@ def pack(rows: list[dict], extra: dict | None = None) -> dict:
 def score_dataset(dataset: str, clips: list[dict]) -> dict:
     smol_rows = read_jsonl(OUT / dataset / "smol.jsonl")
     qwen_rows = read_jsonl(OUT / dataset / "qwen.jsonl")
+    qwen_each = read_jsonl(OUT / dataset / "qwen_each.jsonl")
     options = [{"id": label, "en": class_sentence(label), "zh": ""} for label in sorted({clip["label"] for clip in clips})]
     vlm.load_phrase_encoder()
     pred_cache: dict[str, tuple[str | None, float | None]] = {}
@@ -589,6 +666,10 @@ def score_dataset(dataset: str, clips: list[dict]) -> dict:
                     "ms": float((qwen_rows.get((clip_id, count)) or {}).get("compute_ms") or 0.0),
                 },
                 similarity,
+                lambda index, clip_id=clip["id"]: {
+                    "raw": (qwen_each.get((clip_id, index)) or {}).get("raw") or "",
+                    "ms": float((qwen_each.get((clip_id, index)) or {}).get("compute_ms") or 0.0),
+                },
             )
             pred, score = predict(result["phrase"])
             rows.append(
@@ -709,12 +790,65 @@ def write_csv(path: Path, summary: dict) -> None:
                 )
 
 
+def score_qwen_each_branch(dataset: str, clips: list[dict]) -> dict:
+    """Score the baseline that sends every frame to Qwen by itself."""
+    each = read_jsonl(OUT / dataset / "qwen_each.jsonl")
+    options = [{"id": label, "en": class_sentence(label), "zh": ""} for label in sorted({clip["label"] for clip in clips})]
+    vlm.load_phrase_encoder()
+    pred_cache: dict[str, tuple[str | None, float | None]] = {}
+
+    def predict(phrase: str) -> tuple[str | None, float | None]:
+        key = vlm.canon(phrase)
+        if not key:
+            return None, None
+        if key not in pred_cache:
+            match = vlm.rank_text(phrase, options, limit=1)[0]
+            pred_cache[key] = (match["id"], match["score"])
+        return pred_cache[key]
+
+    rows = []
+    for clip in clips:
+        phrase = ""
+        total = 0.0
+        for index in range(3):
+            row = each.get((clip["id"], index))
+            if row is None or row.get("compute_ms") is None:
+                raise RuntimeError(f"{dataset} is missing per-frame Qwen {clip['id']} #{index}")
+            total += float(row["compute_ms"])
+            text = policy.clean_phrase(row.get("raw") or "")
+            if text:
+                phrase = text
+        pred, score = predict(phrase)
+        rows.append(
+            {
+                "id": clip["id"],
+                "label": clip["label"],
+                "phrase": phrase,
+                "pred": pred,
+                "match_score": score,
+                "latency_ms": round(total, 1),
+                "uploads": 3,
+                "skips": 0,
+                "smol_calls": 0,
+            }
+        )
+    mistakes = []
+    for row in rows:
+        if row["pred"] == row["label"] or len(mistakes) >= 12:
+            continue
+        mistakes.append(
+            {"label": row["label"], "pred": row["pred"], "phrase": row["phrase"], "latency_ms": row["latency_ms"]}
+        )
+    return pack(rows, {"mean_uploads": 3.0, "skip_rate": 0.0, "examples": mistakes})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--datasets", default="ucf101,hmdb51")
     parser.add_argument("--limit", type=int, default=0, help="Use the first N prepared clips. 0 means the full test list.")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--score-only", action="store_true")
+    parser.add_argument("--qwen-each", action="store_true", help="Fill and score one Qwen call per frame. Hybrid rows are left as stored.")
     args = parser.parse_args()
     selected = [item.strip() for item in args.datasets.split(",") if item.strip()]
     builders = {"ucf101": prepare_ucf, "hmdb51": prepare_hmdb}
@@ -733,10 +867,33 @@ def main() -> None:
             print(f"{name}: skipped {len(load_json(skipped_path, []))} clips", flush=True)
     if args.prepare_only:
         return
+    if args.qwen_each:
+        summary_path = OUT / "summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {"protocol": {}, "datasets": {}}
+        summary.setdefault("protocol", {})
+        summary["protocol"]["qwen_baseline"] = (
+            "Each of the three frames is a separate one-image Qwen call. "
+            "The clip phrase is the last frame. Latency is the sum of those calls."
+        )
+        summary.setdefault("datasets", {})
+        for name, clips in prepared.items():
+            run_qwen_each(name, clips)
+            print(f"{name}: scoring per-frame Qwen", flush=True)
+            summary["datasets"].setdefault(name, {})
+            summary["datasets"][name]["qwen"] = score_qwen_each_branch(name, clips)
+        summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_csv(OUT / "sensitivity.csv", summary)
+        import eval_clients
+
+        eval_clients.replace_qwen_reports(list(prepared), [1, 2, 4, 8, 16])
+        print(json.dumps({name: summary["datasets"][name]["qwen"] for name in prepared}, indent=2), flush=True)
+        return
     if not args.score_only:
         for name, clips in prepared.items():
             run_smol(name, clips)
             run_qwen(name, clips)
+    for name, clips in prepared.items():
+        run_qwen_each(name, clips)
     datasets = {}
     for name, clips in prepared.items():
         print(f"{name}: scoring", flush=True)
@@ -756,6 +913,7 @@ def main() -> None:
             "device": str(vlm.pick_device()),
             "smol_runtime": "PyTorch float32 on this machine. This is not the phone WebGPU timing.",
             "qwen_runtime": "PyTorch bfloat16 on this machine.",
+            "qwen_baseline": "Each of the three frames is a separate one-image Qwen call. The clip phrase is the last frame. Latency is the sum of those calls.",
             "note": "A sparse three-frame phrase is not the official video accuracy of either dataset.",
         },
         "limit": args.limit,

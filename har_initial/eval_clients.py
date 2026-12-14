@@ -4,7 +4,7 @@ Each client walks its own clips with the live rule. Pixel checks and SmolVLM
 stay on that client, so clients compute at the same time. A Qwen request
 enters one FIFO queue, which is the laptop inference lock. Phrase similarity
 runs on the server CPU after the lock is released and does not block the next
-image.
+image. The Qwen-only comparison sends every frame as its own GPU job.
 
 The clip phrase does not depend on the queue. Accuracy stays at the
 single-client hybrid number. Latency grows by the time spent waiting for Qwen.
@@ -88,8 +88,16 @@ def trace_hybrid(frames: list[dict], conf_threshold: float, sim_threshold: float
     return {"phrase": segment, "steps": steps}
 
 
-def trace_qwen(raw: str, service_ms: float) -> dict:
-    return {"phrase": policy.clean_phrase(raw), "steps": [("gpu", float(service_ms or 0.0), 0.0)]}
+def trace_qwen(frame_rows: list[dict]) -> dict:
+    """One GPU job per frame. The phrase is the last non-empty frame."""
+    steps = []
+    phrase = ""
+    for row in frame_rows:
+        steps.append(("gpu", float(row.get("compute_ms") or 0.0), 0.0))
+        text = policy.clean_phrase(row.get("raw") or "")
+        if text:
+            phrase = text
+    return {"phrase": phrase, "steps": steps}
 
 
 def _step_sum(steps: list[tuple]) -> float:
@@ -152,6 +160,8 @@ def simulate_queue(client_traces: list[list[dict]]) -> dict:
                     "client": client,
                     "label": clip["label"],
                     "phrase": clip["phrase"],
+                    "start_ms": clip_start[client],
+                    "finish_ms": finish,
                     "latency_ms": finish - clip_start[client],
                     "wait_ms": clip_waits[client],
                 }
@@ -220,6 +230,7 @@ def build_traces(dataset: str) -> list[dict]:
     clips = json.loads((OUT / dataset / "clips.json").read_text(encoding="utf-8"))
     smol_rows = read_jsonl(OUT / dataset / "smol.jsonl")
     qwen_rows = read_jsonl(OUT / dataset / "qwen.jsonl")
+    qwen_each = read_jsonl(OUT / dataset / "qwen_each.jsonl")
     vlm.load_phrase_encoder()
     sim_cache: dict[tuple[str, str], tuple[float, float]] = {}
 
@@ -260,8 +271,13 @@ def build_traces(dataset: str) -> list[dict]:
             return {"raw": row.get("raw") or "", "ms": float(row.get("compute_ms") or 0.0)}
 
         hybrid = trace_hybrid(frames, policy.CONFIDENCE_DEFAULT, policy.SIM_THRESHOLD, qwen_at, similarity)
-        full = qwen_rows.get((clip["id"], 3)) or {}
-        qwen = trace_qwen(full.get("raw") or "", float(full.get("compute_ms") or 0.0))
+        frame_rows = []
+        for index in range(3):
+            row = qwen_each.get((clip["id"], index))
+            if row is None:
+                raise RuntimeError(f"{dataset} is missing per-frame Qwen {clip['id']} #{index}")
+            frame_rows.append(row)
+        qwen = trace_qwen(frame_rows)
         traces.append(
             {
                 "id": clip["id"],
@@ -364,6 +380,78 @@ def _self_check() -> None:
     print("client queue self-check ok")
 
 
+def replace_qwen_reports(datasets: list[str], counts: list[int], seed: int = 0) -> None:
+    """Replace only the per-frame Qwen rows. Hybrid rows stay as stored."""
+    path = OUT / "clients.json"
+    payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"reports": []}
+    kept = [row for row in payload.get("reports", []) if row.get("policy") != "qwen"]
+    fresh = []
+    for dataset in datasets:
+        clips = json.loads((OUT / dataset / "clips.json").read_text(encoding="utf-8"))
+        each = read_jsonl(OUT / dataset / "qwen_each.jsonl")
+        traces = []
+        for clip in clips:
+            rows = []
+            for index in range(3):
+                row = each.get((clip["id"], index))
+                if row is None:
+                    raise RuntimeError(f"{dataset} is missing per-frame Qwen {clip['id']} #{index}")
+                rows.append(row)
+            traced = trace_qwen(rows)
+            traces.append({"label": clip["label"], "qwen": traced})
+        predicted = predict_map(traces, "qwen")
+        jobs = [{**item["qwen"], "label": item["label"]} for item in traces]
+        truth = {vlm.canon(item["qwen"]["phrase"]): predicted[vlm.canon(item["qwen"]["phrase"])] for item in traces}
+        for count in counts:
+            result = simulate_queue(assign(jobs, count, seed))
+            rows = result["rows"]
+            hits = sum(1 for row in rows if truth.get(vlm.canon(row["phrase"])) == row["label"])
+            packed = summarize(rows, result["gpu_busy_ms"], result["makespan_ms"])
+            packed.update(
+                {
+                    "dataset": dataset,
+                    "policy": "qwen",
+                    "clients": count,
+                    "correct": hits,
+                    "accuracy": round(hits / len(rows), 4) if rows else None,
+                }
+            )
+            fresh.append(packed)
+            print(
+                f"{dataset} qwen-each clients={count} acc={packed['accuracy']} "
+                f"mean={packed['mean_latency_ms']} p95={packed['p95_latency_ms']} "
+                f"wait={packed['mean_wait_ms']}",
+                flush=True,
+            )
+    payload["reports"] = kept + fresh
+    payload["qwen_baseline"] = (
+        "Each frame is one single-image Qwen call, so a clip is three GPU jobs. "
+        "The clip phrase is the last frame."
+    )
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    csv_path = OUT / "clients.csv"
+    fields = [
+        "dataset",
+        "policy",
+        "clients",
+        "accuracy",
+        "correct",
+        "clips",
+        "mean_latency_ms",
+        "p95_latency_ms",
+        "mean_wait_ms",
+        "p95_wait_ms",
+        "gpu_busy",
+        "makespan_ms",
+        "client_mean_min_ms",
+        "client_mean_max_ms",
+    ]
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(payload["reports"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--datasets", default="ucf101,hmdb51")
@@ -384,7 +472,8 @@ def main() -> None:
         "similarity": policy.SIM_THRESHOLD,
         "server": "One FIFO queue. Qwen holds the GPU. Phrase similarity uses the CPU after the GPU is released.",
         "clients": "Clips are shuffled and dealt round-robin. Every client starts at time 0 and runs its clips back to back.",
-        "service_time": "Cached laptop PyTorch times from the three-frame eval. SmolVLM is float32. Qwen is bfloat16. This is not phone WebGPU time and does not include the network.",
+        "service_time": "Cached laptop PyTorch times. SmolVLM is float32. Qwen is bfloat16, one call per frame. This is not phone WebGPU time and does not include the network.",
+        "qwen_baseline": "Each frame is one single-image Qwen call, so a clip is three GPU jobs. The clip phrase is the last frame.",
         "reports": reports,
     }
     OUT.mkdir(parents=True, exist_ok=True)

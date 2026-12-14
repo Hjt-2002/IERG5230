@@ -91,9 +91,6 @@
     .weak { color: var(--weak); }
     .text_only, .extended, .held { color: var(--ok); }
     .drafting { color: var(--draft); }
-    .times { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .times div { background: #121922; border-radius: 8px; padding: 8px; }
-    .times b { display: block; font-size: 18px; }
     .error { color: var(--bad); white-space: pre-wrap; }
     .bar {
       margin-top: 8px;
@@ -123,7 +120,7 @@
 <body>
   <main>
     <h1>On-device SmolVLM, server Qwen</h1>
-    <p class="lead">Live mode stores one frame per second and keeps the last three. A frame close to the previous one keeps the ongoing phrase and skips SmolVLM. A confident phrase that still matches the ongoing action stays on the phone. One differing frame waits; the recent frames go to Qwen after a second difference, or immediately when token confidence is low.</p>
+    <p class="lead">1 fps, last 3 frames. A still frame skips SmolVLM. A matching phrase stays on device. Qwen runs after a second change, or at once if confidence is low.</p>
     <div class="status" id="health">Connecting…</div>
     <div class="layout">
       <section class="card">
@@ -143,17 +140,10 @@
         <div class="bar" id="load-bar"><div id="load-fill"></div></div>
       </section>
       <section class="card" id="result">
-        <h2>On device · SmolVLM</h2>
+        <h2 id="local-heading">On device · SmolVLM</h2>
         <div id="local"><span class="meta">No frame yet</span></div>
-        <h2>Server · Qwen</h2>
+        <h2 id="server-heading">Server · Qwen</h2>
         <div id="server"><span class="meta">Waiting for a sentence</span></div>
-        <h2>Timing</h2>
-        <div class="times">
-          <div>On-device generate<b id="t-local">–</b></div>
-          <div>Qwen compute<b id="t-clip">–</b></div>
-          <div>Qwen round trip<b id="t-rtt">–</b></div>
-          <div>Sent to server<b id="t-sent">–</b></div>
-        </div>
       </section>
     </div>
   </main>
@@ -200,9 +190,9 @@
 
     function badge(status) {
       const text = {
-        confirmed: "Phrases agree, kept the phone sentence",
-        corrected: "Qwen phrase replaced the phone sentence",
-        weak: "Qwen returned no phrase, kept the phone sentence",
+        confirmed: "Phrases agree, kept the device sentence",
+        corrected: "Qwen replaced the device sentence",
+        weak: "Qwen returned no phrase, kept the device sentence",
         text_only: "Image stayed on device",
         extended: "Same action, kept the ongoing phrase",
         held: "Qwen still sees the ongoing action",
@@ -229,27 +219,6 @@
       return cleaned.replace(/\s+/g, " ").trim().replace(/^"|"$/g, "");
     }
 
-    function timingList(timing) {
-      if (!timing) return "";
-      const steps = [
-        ["Decode JPEG", timing.decode_ms],
-        ["Fit image", timing.fit_ms],
-        ["Chat template", timing.template_ms],
-        ["Prepare inputs", timing.prepare_ms],
-        ["Generate", timing.generate_ms],
-        ["Confidence", timing.confidence_ms],
-        ["Total", timing.total_ms],
-      ];
-      const rows = steps.map(([name, ms]) => `<li>${name} · ${Number(ms) || 0} ms</li>`);
-      (timing.token_ms || []).forEach((ms, index) => {
-        const label = index === 0
-          ? "Token 1, includes the vision encoder and the prompt"
-          : `Token ${index + 1}`;
-        rows.push(`<li>${label} · ${ms} ms</li>`);
-      });
-      return `<div class="meta">On-device steps</div><ol class="top3">${rows.join("")}</ol>`;
-    }
-
     function showLocal(data) {
       const tokens = (data.tokens || []).map((token) => `<span>${String(token).replace(/</g, "")}</span>`).join("");
       const confidence = data.confidence == null ? "n/a" : data.confidence.toFixed(3);
@@ -257,12 +226,21 @@
         <div class="zh drafting">${normalizeAction(data.raw)}</div>
         <div class="meta">Model output: ${data.raw || ""}</div>
         <div class="tokens">${tokens}</div>
-        <div class="meta">Min token confidence ${confidence} · ${data.device} · ${data.compute_ms} ms</div>
-        ${timingList(data.timing)}`;
-      document.querySelector("#t-local").textContent = `${data.compute_ms} ms`;
+        <div class="meta">Min token confidence ${confidence} · ${data.device}</div>`;
+      placeResults(false);
     }
 
-    function showServer(data, rtt, sent) {
+    function placeResults(qwenFirst) {
+      const parent = document.querySelector("#result");
+      const localHeading = document.querySelector("#local-heading");
+      const serverHeading = document.querySelector("#server-heading");
+      const order = qwenFirst
+        ? [serverHeading, serverEl, localHeading, localEl]
+        : [localHeading, localEl, serverHeading, serverEl];
+      order.forEach((node) => parent.appendChild(node));
+    }
+
+    function showServer(data) {
       const agreement = Number.isFinite(Number(data.agreement))
         ? `Semantic similarity ${Number(data.agreement).toFixed(3)} · threshold ${data.threshold}`
         : "No image was uploaded.";
@@ -277,11 +255,9 @@
         <div class="zh ${data.status}">${escapeHtml(data.final)}</div>
         ${ongoing}
         <div class="meta">${agreement}</div>
-        <div class="meta">Phone phrase: ${escapeHtml(data.phone_phrase || "")}</div>
+        <div class="meta">Device phrase: ${escapeHtml(data.phone_phrase || "")}</div>
         ${qwenLine}`;
-      document.querySelector("#t-clip").textContent = `${data.compute_ms} ms`;
-      document.querySelector("#t-rtt").textContent = `${rtt.toFixed(0)} ms`;
-      document.querySelector("#t-sent").textContent = sent;
+      placeResults(data.status === "corrected");
     }
 
     function showError(error) {
@@ -293,21 +269,13 @@
       const list = images == null ? [] : Array.isArray(images) ? images : [images];
       list.forEach((blob) => body.append("frames", blob, "frame.jpg"));
       Object.entries(fields || {}).forEach(([key, value]) => body.append(key, value == null ? "" : value));
-      const begin = performance.now();
       const response = await fetch(path, { method: "POST", body });
-      const rtt = performance.now() - begin;
       const payload = await response.json().catch(() => ({ detail: response.statusText }));
       if (!response.ok) {
         const detail = typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail || payload);
         throw new Error(detail);
       }
-      return { payload, rtt };
-    }
-
-    function sentLabel(count) {
-      if (!count) return "sentence only";
-      if (count === 1) return "1 frame + sentence";
-      return `${count} frames + sentence`;
+      return payload;
     }
 
     function rememberSegment(data, frameAt) {
@@ -397,14 +365,11 @@
       const batch = options.batch || [];
       const frameAt = options.frameAt || Date.now();
       if (live) {
-        const started = performance.now();
         const pixels = await pixelsOf(blob);
-        const pixelMs = performance.now() - started;
         const quiet = Boolean(segment && leaveStreak === 0 && lastPixels && madOf(lastPixels, pixels) < pixelMadMax);
         lastPixels = pixels;
         if (quiet) {
           localEl.innerHTML = `<div class="meta">This frame is close to the previous one. Kept the ongoing phrase and skipped SmolVLM.</div>`;
-          document.querySelector("#t-local").textContent = `${pixelMs.toFixed(0)} ms`;
           return;
         }
       }
@@ -419,17 +384,14 @@
       if (live && !unsure && segment) {
         serverEl.innerHTML = `<span class="meta">Checking this phrase against the ongoing action…</span>`;
         const check = await post("/api/clip", null, { sentence, previous: segment.phrase });
-        if (check.payload.same_as_segment) {
+        if (check.same_as_segment) {
           leaveStreak = 0;
-          showServer(check.payload, check.rtt, "sentence only");
+          showServer(check);
           return;
         }
         leaveStreak += 1;
         if (leaveStreak < leaveLimit) {
           serverEl.innerHTML = `<span class="meta">Phrase left the ongoing action once (${leaveStreak}/${leaveLimit}). Waiting for the next frame before uploading.</span>`;
-          document.querySelector("#t-clip").textContent = `${check.payload.compute_ms} ms`;
-          document.querySelector("#t-rtt").textContent = `${check.rtt.toFixed(0)} ms`;
-          document.querySelector("#t-sent").textContent = "sentence only";
           return;
         }
         upload = true;
@@ -445,11 +407,10 @@
       const fields = { sentence, previous: live && segment ? segment.phrase : "" };
       const checked = await post("/api/clip", upload ? frameBlobs.map((item) => item.blob) : null, fields);
       if (live) {
-        rememberSegment(checked.payload, frameAt);
+        rememberSegment(checked, frameAt);
         leaveStreak = 0;
       }
-      const count = Number(checked.payload.frame_count) || 0;
-      showServer(checked.payload, checked.rtt, sentLabel(count));
+      showServer(checked);
     }
 
     async function captureFrame() {
